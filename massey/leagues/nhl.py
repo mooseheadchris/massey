@@ -29,32 +29,54 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from massey.data.cache import DEFAULT_CACHE_DIR, USER_AGENT, Cache, with_retry
-from massey.models import DEFAULT_RIDGE
 from massey.leagues.base import GameRecord, filter_by_cutoff
 
 logger = logging.getLogger(__name__)
 
 name = "nhl"
-margin_units = "outcome points"
 default_skip_weeks: int | None = None
 default_skip_games: int | None = 100
 
-#: Untuned, unlike the NFL's. No season of real NHL results has been pulled
-#: through a backtest yet, so these stay at the neutral defaults rather than
-#: borrowing the NFL's measured values: ridge is scale-invariant here, but the
-#: NHL plays 82 games to the NFL's 17, which changes how much a given penalty
-#: shrinks. Sweep them once you have a season cached.
-default_ridge = DEFAULT_RIDGE
-default_prior_retention = 0.0
+#: Model defaults, chosen by the staged walk-forward search in
+#: :mod:`massey.tune` over the 2021-24 seasons (log loss pooled over ~4,850
+#: games) and checked on 2025 as a holdout. See the README for the tables.
+#:
+#: * Ridge 30 was the largest single gain over the old ridge of 1: an
+#:   82-game season with low-scoring, noisy games wants far more shrinkage.
+#: * Three-quarters of last season's ratings as the prior beat a half, a
+#:   quarter and none.
+#: * The back-to-back term fits at about -0.45 goals for the tired team.
+#: * Recency weighting made every season worse at every half-life tried
+#:   (30-150 days), so it stays off.
+#: * Goal differential edged outcome points on log loss and lost to it on
+#:   accuracy; the two are within noise of each other.
+default_ridge = 30.0
+default_prior_retention = 0.75
+default_half_life_days: float | None = None
+default_rest_features = True
+default_margin_mode = "goals"
+default_margin_cap: float | None = None
+default_ot_credit = 0.0
 
-#: Starting logistic scale for turning a predicted outcome-point margin into a
-#: home win probability, used only until the backtest has fitted its own.
-default_logistic_scale = 0.35
+#: Starting logistic scale for turning a predicted margin into a home win
+#: probability, used only until the backtest has fitted its own. Per margin
+#: mode, since a goal and an outcome point are different units.
+LOGISTIC_SCALES = {"outcome": 0.35, "goals": 0.7, "regulation": 0.8}
+default_logistic_scale = LOGISTIC_SCALES[default_margin_mode]
+
+#: Units of the rating margin under each mode, for report headers.
+MARGIN_UNITS = {"outcome": "outcome points", "goals": "goals", "regulation": "regulation goals"}
+margin_units = MARGIN_UNITS[default_margin_mode]
+
+#: Old franchise code -> current one, so a relocated club's ratings carry into
+#: the next season's prior. The Arizona Coyotes became Utah's club in 2024.
+FRANCHISE_ALIASES: dict[str, str] = {"ARI": "UTA"}
 
 #: The rating margin for a win by each outcome type, from the winner's
 #: perspective; the loser gets the negative. Deliberately symmetric, which is
@@ -245,6 +267,71 @@ def margin_from_outcome(
         f"NHL game ended level at {home_score}-{away_score}; "
         "every game is settled in regulation, overtime or a shootout"
     )
+
+
+#: Margin targets :func:`remargin` can produce.
+#:
+#: * ``"outcome"`` -- the :data:`NHL_POINTS` scale (the loader's own output).
+#: * ``"goals"`` -- goal differential, capped at ``cap``. An overtime or
+#:   shootout winner is credited with its one-goal final margin.
+#: * ``"regulation"`` -- goal differential *after sixty minutes*, capped. An
+#:   overtime or shootout game was level at the end of regulation, so it scores
+#:   ``0``, plus ``ot_credit`` to the eventual winner. This is the usual
+#:   analytics treatment: 3-on-3 overtime and the shootout are close to coin
+#:   flips, so they say little about which team is better.
+MARGIN_MODES = ("outcome", "goals", "regulation")
+
+
+def remargin(
+    records: Sequence[GameRecord],
+    mode: str,
+    *,
+    cap: float | None = 3.0,
+    ot_credit: float = 0.0,
+) -> list[GameRecord]:
+    """Re-express each game's margin under a different rating target.
+
+    The loader produces outcome-points margins; this swaps the target without
+    touching anything else on the record. Winner accuracy is unaffected by the
+    choice, because who won is read from the raw scores.
+
+    Args:
+        records: Loaded NHL games, which must carry scores and an outcome.
+        mode: One of :data:`MARGIN_MODES`.
+        cap: Largest absolute goal margin kept, for ``"goals"`` and
+            ``"regulation"``. Caps empty-net goals and blowouts. ``None`` for
+            no cap.
+        ot_credit: For ``"regulation"``, the margin credited to the winner of
+            a game decided in overtime or a shootout.
+
+    Returns:
+        New records with the margin replaced.
+
+    Raises:
+        ValueError: If ``mode`` is unknown, or a record lacks the scores or
+            outcome the mode needs.
+    """
+    if mode not in MARGIN_MODES:
+        raise ValueError(f"margin mode must be one of {MARGIN_MODES}, got {mode!r}")
+    if mode == "outcome":
+        return [
+            replace(r, margin=margin_from_outcome(r.home_score, r.away_score, r.outcome))
+            if r.home_score is not None and r.outcome is not None
+            else r
+            for r in records
+        ]
+
+    out: list[GameRecord] = []
+    for record in records:
+        if record.home_score is None or record.away_score is None:
+            raise ValueError(f"game {record.game_id} has no scores to build a goal margin from")
+        diff = float(record.home_score - record.away_score)
+        if mode == "regulation" and record.outcome in ("OT", "SO"):
+            diff = ot_credit if diff > 0 else -ot_credit
+        elif cap is not None:
+            diff = max(-cap, min(cap, diff))
+        out.append(replace(record, margin=diff))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -478,6 +565,9 @@ def load_games(
     refresh: bool = False,
     delay: float = 1.0,
     teams: Sequence[str] | None = None,
+    margin_mode: str | None = None,
+    margin_cap: float | None = -1.0,
+    ot_credit: float | None = None,
 ) -> list[GameRecord]:
     """Load completed NHL games for a season as rating inputs.
 
@@ -491,6 +581,12 @@ def load_games(
         refresh: Re-fetch even if a cached copy exists.
         delay: Seconds between live requests.
         teams: Explicit team codes to fetch. Defaults to discovery.
+        margin_mode: Rating target, one of :data:`MARGIN_MODES`. Defaults to
+            :data:`default_margin_mode`.
+        margin_cap: Goal-margin cap for the goal-based modes; ``None`` for no
+            cap. Defaults to :data:`default_margin_cap`.
+        ot_credit: Overtime/shootout winner's margin under ``"regulation"``.
+            Defaults to :data:`default_ot_credit`.
 
     Returns:
         Completed games, oldest first.
@@ -511,6 +607,12 @@ def load_games(
     ]
 
     records.sort(key=lambda record: (record.date, record.game_id))
+    records = remargin(
+        records,
+        margin_mode or default_margin_mode,
+        cap=default_margin_cap if margin_cap == -1.0 else margin_cap,
+        ot_credit=default_ot_credit if ot_credit is None else ot_credit,
+    )
     return filter_by_cutoff(records, as_of=as_of)
 
 

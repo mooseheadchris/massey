@@ -19,9 +19,9 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from massey.backtest import BacktestConfig, GamePrediction, run_backtest
+from massey.backtest import BacktestConfig, GamePrediction, fit_ratings, run_backtest
 from massey.leagues.base import GameRecord
-from massey.models import DEFAULT_RIDGE, solve_massey
+from massey.models import DEFAULT_RIDGE
 
 #: The page template, alongside this module.
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "league_page.html"
@@ -39,6 +39,10 @@ def build_season_payload(
     backtest_config: BacktestConfig | None = None,
     prior: Mapping[str, float] | None = None,
     prior_meta: dict[str, Any] | None = None,
+    half_life_days: float | None = None,
+    rest: bool = False,
+    margin_units: str | None = None,
+    logistic_scale: float | None = None,
 ) -> dict[str, Any]:
     """Assemble everything the page shows for one season.
 
@@ -51,6 +55,12 @@ def build_season_payload(
             metrics and per-game predictions are included.
         prior: Ratings to shrink toward instead of zero.
         prior_meta: What that prior was built from, for the page to display.
+        half_life_days: Recency half-life for the full-season fit.
+        rest: Fit the back-to-back term in the full-season fit. The page's
+            matchup predictor has no schedule to read, so it leaves it out.
+        margin_units: Units label; defaults to the league's own.
+        logistic_scale: Probability scale when no backtest is run; defaults
+            to the league's own.
 
     Returns:
         A JSON-serialisable payload.
@@ -62,8 +72,8 @@ def build_season_payload(
         raise ValueError(f"no completed {league.name.upper()} games for {season}")
 
     ordered = sorted(games, key=lambda record: (record.date, record.game_id))
-    result = solve_massey(
-        [record.to_game() for record in ordered], ridge=ridge, prior=prior
+    result = fit_ratings(
+        ordered, ridge=ridge, prior=prior, half_life_days=half_life_days, rest=rest
     )
 
     summary = None
@@ -79,14 +89,14 @@ def build_season_payload(
     scale = (
         summary.final_logistic_scale
         if summary is not None
-        else league.default_logistic_scale
+        else (logistic_scale if logistic_scale is not None else league.default_logistic_scale)
     )
 
     return {
         "league": league.name,
         "league_label": league.name.upper(),
         "season": str(season),
-        "margin_units": league.margin_units,
+        "margin_units": margin_units or league.margin_units,
         "meta": {
             "games_fitted": result.n_games,
             "neutral_games": sum(1 for record in ordered if record.neutral),

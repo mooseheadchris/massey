@@ -145,11 +145,10 @@ together or not at all.
 Weeks 1–4 moved from 0.502, *below* the 0.527 home-team baseline, to 0.611,
 clearly above it. That window is the whole point of the prior.
 
-The NHL's defaults are **not tuned** — no season of real NHL results has been
-run through a backtest yet, so it keeps ridge 1 and no prior. Ridge is
-scale-invariant in this formulation, so the NFL's value is not obviously wrong
-for hockey, but the NHL plays 82 games to the NFL's 17, and that changes how
-much a given penalty shrinks. Sweep it once you have a season cached.
+The NHL's defaults came from `python -m massey.cli tune`, a staged
+walk-forward search (see [NHL augmentations](#nhl-augmentations)): ridge 30,
+three-quarters of last season carried over, a goal-differential target and a
+back-to-back term.
 
 ## Margins
 
@@ -158,9 +157,17 @@ in `massey/leagues/nfl.py` caps the absolute margin to test diminishing returns
 on blowouts; the default is `None`, meaning no cap. `--max-margin 28` overrides
 it per run.
 
-**NHL** — *not* goal differential. A 6-1 romp and a 2-1 win are the same result
-in the standings, so the target is an outcome-based points differential from
-`NHL_POINTS` in `massey/leagues/nhl.py`:
+**NHL** — selectable with `--margin-mode`; the default is `goals`.
+
+| Mode         | Target                                                                 |
+| ------------ | ---------------------------------------------------------------------- |
+| `goals`      | Goal differential, optionally capped with `--margin-cap` (default: none) |
+| `regulation` | Goal differential after 60 minutes: OT and shootout games score 0      |
+| `outcome`    | Outcome points from `NHL_POINTS`, below                                |
+
+The three came out within noise of each other in the backtest (see below);
+`goals` won narrowly on log loss. The `outcome` scale treats a 6-1 romp and a
+2-1 win as the same result, which is how the standings see them:
 
 | How it ended | Winner | Loser |
 | ------------ | -----: | ----: |
@@ -267,8 +274,69 @@ These use the default three-week warm-up, which skips exactly the window the
 carry-over prior does most of its work in -- see below for what it is worth
 there.
 
-No NHL figures are listed here yet: the field names are confirmed against a
-live payload, but no full season has been pulled and backtested.
+NHL, before and after the augmentations below (100-game warm-up, ~1,212 games
+scored per season):
+
+| Season | Old accuracy | New accuracy | Home baseline | Old log loss | New log loss |
+| -----: | -----------: | -----------: | ------------: | -----------: | -----------: |
+|   2021 |        62.0% |        63.1% |         53.9% |       0.6624 |       0.6469 |
+|   2022 |        60.2% |        59.9% |         51.9% |       0.6728 |       0.6603 |
+|   2023 |        57.1% |        59.3% |         54.3% |       0.6755 |       0.6652 |
+|   2024 |        59.1% |        59.7% |         56.6% |       0.6785 |       0.6677 |
+|   2025 |        54.4% |        52.8% |         52.2% |       0.6926 |       0.6878 |
+
+Log loss improved in every season, including 2025, which played no part in
+choosing the settings. Accuracy is a different story: it moved up in four
+seasons and down in 2025, and none of it is distinguishable from noise. On the
+games where the old and new models picked differently, a paired (McNemar)
+test gives p = 0.11 over 2021–24 and p = 0.28 for 2025. Read NHL accuracy
+with that in mind: a season of hockey is ~1,200 games, so ±1.4 points is one
+standard error.
+
+## NHL augmentations
+
+Hockey is low-scoring and close, so even a well-tuned team-strength model picks
+roughly 58–60% of winners; betting markets do little better. The useful gains
+are in the probabilities, so the search below is ranked on **log loss**.
+
+```bash
+python -m massey.cli tune --league nhl --season 2021 2022 2023 2024 --holdout 2025
+```
+
+Each stage adds one augmentation to the best settings so far and re-sweeps the
+ridge with it. The tuning seasons are pooled (~4,850 scored games); the holdout
+season is scored once at the end. The report is written to
+`output/nhl_tune.md`.
+
+| Stage | Augmentation | Result | Default |
+| ----- | ------------ | ------ | ------- |
+| — | baseline: outcome points, ridge 1, no prior | 59.6%, log loss 0.6723 | |
+| 1 | **margin target × ridge** | ridge 1 → 30 was the big win (0.6723 → 0.6675); the target itself barely mattered | `goals`, ridge 30 |
+| 2 | **recency weighting** (`--half-life`) | worse at every half-life tried, 30–150 days | off |
+| 3 | **back-to-back term** (`--rest`) | 0.6672 → 0.6650; a tired team gives up ~0.45 goals | on |
+| 4 | **last-season prior × ridge** | 0.6650 → 0.6600; retention 0.75 beat 0.5, 0.25 and 0 | 0.75 |
+
+What each one is, briefly:
+
+- **Margin target.** Goal differential uses more of the result than the
+  ±3/±2/±1 outcome scale, and `regulation` treats 3-on-3 overtime and the
+  shootout as the coin flips they mostly are. In practice all three predicted
+  about equally well once the ridge was right.
+- **Recency weighting.** Weighted least squares, each game counting
+  `0.5 ** (age / half_life)`. The usual argument is that rosters change
+  mid-season; over these seasons the extra noise from discarding old games
+  cost more than that bought.
+- **Back-to-back.** One extra fitted term, `home_b2b − away_b2b` (1 if a team
+  also played the previous day), estimated alongside home-ice advantage. It
+  comes from the schedule only, so it leaks nothing. The browser page's matchup
+  predictor has no schedule to read and leaves it out.
+- **Prior.** As described above; for the NHL, relocated clubs are followed
+  through `FRANCHISE_ALIASES` (Arizona → Utah), so they do not start from
+  average.
+
+Not attempted, and the obvious next steps: starting-goalie adjustments and
+shot- or expected-goals-based targets. Both need per-game box scores or
+play-by-play, which is roughly 1,300 more requests per season.
 
 ## Viewing in a browser
 
@@ -367,12 +435,14 @@ massey/
   data/cache.py        read-through disk cache + retry/backoff helper
   leagues/base.py      GameRecord, the adapter protocol, shared cutoff logic
   leagues/nfl.py       nflreadpy loading, point margins, the margin cap
-  leagues/nhl.py       api-web loading, outcome-points margins, defensive reads
-  backtest.py          walk-forward evaluation and metrics
+  leagues/nhl.py       api-web loading, margin targets, defensive reads
+  leagues/schedule_features.py  back-to-back covariate from game dates
+  backtest.py          walk-forward evaluation, metrics, recency weights
+  tune.py              staged search over the NHL augmentations
   cli.py               argument parsing, console tables, CSV/JSON output
   web.py               builds the page payload and renders the HTML
   templates/           the page itself: one file, no external dependencies
-tests/                 208 tests; see below
+tests/                 234 tests; see below
 data/raw/              cached raw pulls (gitignored)
 output/                generated CSV and JSON (gitignored)
 ```
@@ -383,7 +453,7 @@ output/                generated CSV and JSON (gitignored)
 pytest -q
 ```
 
-208 tests, no network access required — the league tests seed the cache and run
+234 tests, no network access required — the league tests seed the cache and run
 the real loaders against it.
 
 - `test_massey.py` — the solver against a synthetic four-team league with known

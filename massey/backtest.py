@@ -18,7 +18,7 @@ Two knobs matter for interpreting the output:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from itertools import groupby
 from typing import Iterable, Mapping, Sequence
@@ -26,6 +26,7 @@ from typing import Iterable, Mapping, Sequence
 import numpy as np
 
 from massey.leagues.base import GameRecord
+from massey.leagues.schedule_features import rest_features
 from massey.models import DEFAULT_RIDGE, Game, predict_margin, solve_massey
 
 #: Refit cadences accepted by :func:`run_backtest`.
@@ -59,6 +60,12 @@ class BacktestConfig:
             nothing into any prediction. Note that the first batch of games
             still goes unscored, because a fit needs at least one game -- with
             per-day refitting that is only the season's opening day.
+        half_life_days: Recency weighting. Each training game counts
+            ``0.5 ** (age_in_days / half_life_days)``, its age measured from
+            the date being predicted. ``None`` weights every game equally.
+        rest_features: Fit a back-to-back coefficient alongside home-field
+            advantage, and use it in predictions. See
+            :mod:`massey.leagues.schedule_features`.
     """
 
     ridge: float = DEFAULT_RIDGE
@@ -68,8 +75,12 @@ class BacktestConfig:
     logistic_scale: float = 0.13
     min_calibration_games: int = 50
     prior: Mapping[str, float] | None = None
+    half_life_days: float | None = None
+    rest_features: bool = False
 
     def __post_init__(self) -> None:
+        if self.half_life_days is not None and self.half_life_days <= 0:
+            raise ValueError(f"half_life_days must be positive, got {self.half_life_days}")
         if self.refit not in REFIT_CADENCES:
             raise ValueError(f"refit must be one of {REFIT_CADENCES}, got {self.refit!r}")
 
@@ -188,7 +199,8 @@ def run_backtest(
     config = config or BacktestConfig()
     ordered = sorted(games, key=lambda record: (record.date, record.game_id))
 
-    history: list[Game] = []
+    features = rest_features(ordered) if config.rest_features else {}
+    history: list[GameRecord] = []
     predictions: list[GamePrediction] = []
     calibration: list[tuple[float, bool]] = []
     fitted_hfas: list[float] = []
@@ -200,7 +212,11 @@ def run_backtest(
 
     for batch in _batches(ordered, config.refit):
         result = (
-            solve_massey(history, ridge=config.ridge, prior=config.prior)
+            solve_massey(
+                training_games(history, batch[0].date, config, features),
+                ridge=config.ridge,
+                prior=config.prior,
+            )
             if history
             else None
         )
@@ -222,7 +238,11 @@ def run_backtest(
 
             try:
                 predicted = predict_margin(
-                    result, record.home, record.away, neutral=record.neutral
+                    result,
+                    record.home,
+                    record.away,
+                    neutral=record.neutral,
+                    features=features.get(record.game_id, ()),
                 )
             except KeyError:
                 # A team with no prior games has no rating, so there is nothing
@@ -256,7 +276,7 @@ def run_backtest(
             if home_won is not None:
                 calibration.append((predicted, home_won))
 
-        history.extend(record.to_game() for record in batch)
+        history.extend(batch)
 
     summary = summarise(
         predictions,
@@ -270,6 +290,70 @@ def run_backtest(
         logistic_scale=final_scale,
     )
     return summary, predictions
+
+
+def training_games(
+    records: Sequence[GameRecord],
+    reference: date,
+    config: BacktestConfig,
+    features: Mapping[str, tuple[tuple[str, float], ...]] | None = None,
+) -> list[Game]:
+    """Turn past games into solver rows, with recency weights and covariates.
+
+    Args:
+        records: Games to train on, all played before ``reference``.
+        reference: The date the ratings are for; a game's age is measured
+            back from it.
+        config: Supplies ``half_life_days``.
+        features: Game id -> covariates, from
+            :func:`~massey.leagues.schedule_features.rest_features`.
+
+    Returns:
+        Solver input rows.
+    """
+    features = features or {}
+    rows = []
+    for record in records:
+        game = record.to_game()
+        weight = 1.0
+        if config.half_life_days is not None:
+            age = (reference - record.date).days
+            weight = 0.5 ** (max(age, 0) / config.half_life_days)
+        rows.append(replace(game, weight=weight, features=features.get(record.game_id, ())))
+    return rows
+
+
+def fit_ratings(
+    records: Sequence[GameRecord],
+    *,
+    ridge: float = DEFAULT_RIDGE,
+    prior: Mapping[str, float] | None = None,
+    half_life_days: float | None = None,
+    rest: bool = False,
+    reference: date | None = None,
+):
+    """Fit ratings on a set of games with the same augmentations the backtest uses.
+
+    Args:
+        records: Games to fit.
+        ridge: Ridge penalty.
+        prior: Ratings to shrink toward.
+        half_life_days: Recency half-life, or ``None`` for equal weights.
+        rest: Fit the back-to-back coefficient.
+        reference: Date ages are measured from for recency weighting.
+            Defaults to the last game's date.
+
+    Returns:
+        The fitted :class:`~massey.models.MasseyResult`.
+    """
+    if not records:
+        raise ValueError("cannot fit ratings with no games")
+    reference = reference or max(record.date for record in records)
+    config = BacktestConfig(ridge=ridge, half_life_days=half_life_days)
+    features = rest_features(records) if rest else None
+    return solve_massey(
+        training_games(records, reference, config, features), ridge=ridge, prior=prior
+    )
 
 
 def summarise(

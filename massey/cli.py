@@ -1,9 +1,11 @@
 """Command-line interface.
 
-Three commands::
+Commands::
 
     python -m massey.cli rate     --league nfl --season 2026
     python -m massey.cli backtest --league nhl --season 2025
+    python -m massey.cli export   --league nhl --season 2025 2024
+    python -m massey.cli tune     --league nhl --season 2021 2022 2023 2024 --holdout 2025
     python -m massey.cli inspect  --league nhl --season 2025
 
 ``rate`` prints a ranked table and writes it to ``output/``. ``backtest`` walks
@@ -30,11 +32,12 @@ from massey.backtest import (
     BacktestConfig,
     BacktestSummary,
     GamePrediction,
+    fit_ratings,
     run_backtest,
 )
 from massey.leagues import LEAGUES, get_league
 from massey.leagues.base import GameRecord
-from massey.models import MasseyResult, carry_over_prior, solve_massey
+from massey.models import MasseyResult, carry_over_prior
 from massey.web import build_season_payload, render_page
 
 #: Where CSV and JSON outputs are written.
@@ -107,6 +110,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="how often the backtest refits ratings (default: per-day)",
     )
 
+    tune = subparsers.add_parser(
+        "tune",
+        help="staged walk-forward search over the model's augmentations (NHL)",
+    )
+    _add_common_arguments(tune, cutoffs=False, multi_season=True)
+    tune.add_argument(
+        "--holdout",
+        nargs="*",
+        default=[],
+        metavar="SEASON",
+        help="seasons scored once with the chosen settings, never used to choose them",
+    )
+    tune.add_argument(
+        "--skip-games",
+        type=int,
+        default=None,
+        help="use this many opening games for training only (default: the league's own)",
+    )
+
     inspect = subparsers.add_parser(
         "inspect", help="dump the raw field names the league's data source returned"
     )
@@ -140,6 +162,36 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
             "the league's own). Steadies early-season ratings, and costs one "
             "extra season of data to load."
         ),
+    )
+    parser.add_argument(
+        "--margin-mode",
+        choices=("outcome", "goals", "regulation"),
+        default=None,
+        help=(
+            "NHL rating target: outcome points (+/-3/2/1), goal differential, or "
+            "goal differential after regulation (default: the league's own)"
+        ),
+    )
+    parser.add_argument(
+        "--margin-cap",
+        type=float,
+        default=None,
+        help="NHL only: cap the goal margin at this value; 0 means no cap "
+        "(default: the league's own)",
+    )
+    parser.add_argument(
+        "--half-life",
+        type=float,
+        default=None,
+        metavar="DAYS",
+        help="recency weighting: a game this many days old counts half; 0 "
+        "switches it off (default: the league's own)",
+    )
+    parser.add_argument(
+        "--rest",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="fit a back-to-back term from the schedule (default: the league's own)",
     )
 
 
@@ -237,9 +289,22 @@ def _apply_league_defaults(args: argparse.Namespace, league: Any) -> None:
     for name, default in (
         ("ridge", league.default_ridge),
         ("prior_retention", league.default_prior_retention),
+        ("half_life", getattr(league, "default_half_life_days", None)),
+        ("rest", getattr(league, "default_rest_features", False)),
+        ("margin_mode", getattr(league, "default_margin_mode", None)),
     ):
         if getattr(args, name, None) is None and hasattr(args, name):
             setattr(args, name, default)
+
+    if getattr(args, "half_life", None) == 0:
+        args.half_life = None
+
+    # Units and the starting probability scale follow the margin target.
+    mode = getattr(args, "margin_mode", None)
+    units = getattr(league, "MARGIN_UNITS", {})
+    scales = getattr(league, "LOGISTIC_SCALES", {})
+    args.margin_units = units.get(mode, league.margin_units)
+    args.logistic_scale = scales.get(mode, league.default_logistic_scale)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -270,6 +335,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _command_export(args, league, season)
         if args.command == "inspect":
             return _command_inspect(args, league, season)
+        if args.command == "tune":
+            return _command_tune(args, league, season)
     except Exception as error:  # noqa: BLE001 - a CLI should not show a traceback
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -285,14 +352,19 @@ def _command_rate(args: argparse.Namespace, league: Any, season: Any) -> int:
         return 1
 
     prior, prior_meta = _build_prior(args, league, season)
-    result = solve_massey(
-        [game.to_game() for game in games], ridge=args.ridge, prior=prior
+    result = fit_ratings(
+        games,
+        ridge=args.ridge,
+        prior=prior,
+        half_life_days=args.half_life,
+        rest=args.rest,
+        reference=args.as_of,
     )
     table = ratings_table(result)
 
     print(_rate_header(league, season, games, result, args, prior_meta))
     print()
-    print(format_ratings_table(table, units=league.margin_units))
+    print(format_ratings_table(table, units=args.margin_units))
 
     if not args.no_save:
         paths = _save_ratings(table, result, league, season, args)
@@ -315,14 +387,17 @@ def _command_backtest(args: argparse.Namespace, league: Any, season: Any) -> int
         skip_weeks=args.skip_weeks if args.skip_weeks is not None else league.default_skip_weeks,
         skip_games=args.skip_games if args.skip_games is not None else league.default_skip_games,
         refit=args.refit,
-        logistic_scale=league.default_logistic_scale,
+        logistic_scale=args.logistic_scale,
         prior=prior,
+        half_life_days=args.half_life,
+        rest_features=args.rest,
     )
     summary, predictions = run_backtest(
         games, league=league.name, season=str(season), config=config
     )
 
-    print(format_backtest_summary(summary, units=league.margin_units))
+    print(format_backtest_summary(summary, units=args.margin_units))
+    print(_augmentation_line(args))
     if prior_meta:
         print(
             f"  prior               : {prior_meta['season']} ratings x "
@@ -349,7 +424,9 @@ def _command_export(args: argparse.Namespace, league: Any, seasons: Any) -> int:
             skip_weeks=league.default_skip_weeks,
             skip_games=league.default_skip_games,
             refit=args.refit,
-            logistic_scale=league.default_logistic_scale,
+            logistic_scale=args.logistic_scale,
+            half_life_days=args.half_life,
+            rest_features=args.rest,
         )
 
     payloads: list[dict[str, Any]] = []
@@ -374,6 +451,10 @@ def _command_export(args: argparse.Namespace, league: Any, seasons: Any) -> int:
             backtest_config=config,
             prior=prior,
             prior_meta=prior_meta,
+            half_life_days=args.half_life,
+            rest=args.rest,
+            margin_units=args.margin_units,
+            logistic_scale=args.logistic_scale,
         )
         payloads.append(payload)
 
@@ -398,6 +479,57 @@ def _command_export(args: argparse.Namespace, league: Any, seasons: Any) -> int:
     print()
     print(f"Open it by double-clicking {page.name}, or:  open {page}")
     return 0
+
+
+def _command_tune(args: argparse.Namespace, league: Any, seasons: Any) -> int:
+    """Run the staged augmentation search and print a markdown report."""
+    if not hasattr(league, "remargin"):
+        print(f"tune supports leagues with selectable margin targets; {league.name} has none",
+              file=sys.stderr)
+        return 1
+    from massey.tune import SeasonData, format_report, run_search
+
+    tune_seasons = [int(s) for s in (seasons if isinstance(seasons, list) else [seasons])]
+    holdout = [int(s) for s in args.holdout]
+
+    def load(season: int) -> list[GameRecord]:
+        return league.load_games(
+            season,
+            include_playoffs=args.include_playoffs,
+            cache_dir=args.cache_dir,
+            refresh=args.refresh,
+            margin_mode="outcome",
+        )
+
+    data = SeasonData(load, league.remargin)
+    skip = args.skip_games if args.skip_games is not None else league.default_skip_games
+    report = run_search(
+        data,
+        tune_seasons,
+        holdout,
+        skip_games=skip or 0,
+        aliases=getattr(league, "FRANCHISE_ALIASES", None),
+        progress=lambda line: print(line, file=sys.stderr, flush=True),
+    )
+    text = format_report(report, tune_seasons, holdout)
+    print(text)
+
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / f"{league.name}_tune.md"
+    path.write_text(text)
+    print(f"wrote {path}")
+    return 0
+
+
+def _augmentation_line(args: argparse.Namespace) -> str:
+    """Describe the optional model augmentations in force."""
+    parts = []
+    if getattr(args, "margin_mode", None):
+        parts.append(f"target {args.margin_mode}")
+    parts.append(f"half-life {args.half_life:g}d" if args.half_life else "no recency weighting")
+    parts.append("back-to-back term" if args.rest else "no rest term")
+    return f"  augmentations       : {', '.join(parts)}"
 
 
 def _command_inspect(args: argparse.Namespace, league: Any, season: Any) -> int:
@@ -445,6 +577,9 @@ def _build_prior(
 
     previous = league.previous_season(season)
     try:
+        options = _margin_options(args, league)
+        if getattr(args, "max_margin", None) is not None and league.name == "nfl":
+            options["max_margin"] = args.max_margin
         games = league.load_games(
             previous,
             include_playoffs=args.include_playoffs,
@@ -452,6 +587,7 @@ def _build_prior(
             # A finished season never changes, so --refresh has nothing to gain
             # here and would cost another full pull.
             refresh=False,
+            **options,
         )
     except Exception as error:  # noqa: BLE001 - any failure here is non-fatal
         print(
@@ -469,9 +605,19 @@ def _build_prior(
         )
         return None, {}
 
-    fitted = solve_massey([game.to_game() for game in games], ridge=args.ridge)
+    fitted = fit_ratings(
+        games,
+        ridge=args.ridge,
+        half_life_days=getattr(args, "half_life", None),
+        rest=getattr(args, "rest", False),
+    )
+    prior = carry_over_prior(fitted, retention)
+    # A relocated club keeps its ratings under its new code.
+    for old, new in getattr(league, "FRANCHISE_ALIASES", {}).items():
+        if old in prior and new not in prior:
+            prior[new] = prior.pop(old)
     return (
-        carry_over_prior(fitted, retention),
+        prior,
         {"season": str(previous), "retention": retention, "games": fitted.n_games},
     )
 
@@ -492,12 +638,24 @@ def _load_games(
         "cache_dir": args.cache_dir,
         "refresh": args.refresh,
     }
-    # --max-margin is an NFL-side knob; the NHL margin is already a small
-    # integer scale and has nothing to cap.
+    # --max-margin is the NFL's cap; the NHL has its own margin options.
     if getattr(args, "max_margin", None) is not None and league.name == "nfl":
         options["max_margin"] = args.max_margin
+    options.update(_margin_options(args, league))
 
     return league.load_games(season, **options)
+
+
+def _margin_options(args: argparse.Namespace, league: Any) -> dict[str, Any]:
+    """The NHL's margin-target options, for leagues that take them."""
+    if not hasattr(league, "remargin"):
+        return {}
+    options: dict[str, Any] = {}
+    if getattr(args, "margin_mode", None):
+        options["margin_mode"] = args.margin_mode
+    if getattr(args, "margin_cap", None) is not None:
+        options["margin_cap"] = args.margin_cap or None
+    return options
 
 
 # --------------------------------------------------------------------------- #
@@ -557,10 +715,14 @@ def _rate_header(
         f"{league.name.upper()} {season} Massey ratings",
         f"  games fitted       : {result.n_games} "
         f"({neutral} at neutral sites, {games[0].date} to {games[-1].date})",
-        f"  home-field advantage: {result.hfa:+.3f} {league.margin_units} (fitted)",
+        f"  home-field advantage: {result.hfa:+.3f} {args.margin_units} (fitted)",
         f"  ridge penalty       : {result.ridge:g}",
-        f"  in-sample margin MAE: {result.residual_mae:.3f} {league.margin_units}",
+        f"  in-sample margin MAE: {result.residual_mae:.3f} {args.margin_units}",
     ]
+    for name, value in result.coefficients.items():
+        lines.append(f"  {name + ' coefficient':<20}: {value:+.3f} {args.margin_units} (fitted)")
+    if league.name == "nhl":
+        lines.append(_augmentation_line(args))
     if prior_meta:
         lines.append(
             f"  prior               : {prior_meta['season']} ratings x "
@@ -648,7 +810,11 @@ def _save_ratings(
             {
                 "league": league.name,
                 "season": str(season),
-                "margin_units": league.margin_units,
+                "margin_units": args.margin_units,
+                "margin_mode": getattr(args, "margin_mode", None),
+                "half_life_days": getattr(args, "half_life", None),
+                "rest_features": getattr(args, "rest", False),
+                "coefficients": result.coefficients,
                 "home_field_advantage": result.hfa,
                 "ridge": result.ridge,
                 "games_fitted": result.n_games,

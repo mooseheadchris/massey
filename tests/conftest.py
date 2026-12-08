@@ -175,3 +175,19 @@ def nfl_cache_with_history(tmp_path: Path) -> Path:
     write_nfl_season(tmp_path / "raw", 2024)
     write_nfl_season(tmp_path / "raw", 2025)
     return tmp_path / "raw"
+
+
+@pytest.fixture(autouse=True)
+def _no_live_nhl_requests(monkeypatch):
+    """Fail fast if a test would reach the live NHL API.
+
+    Tests run against seeded caches. A season missing from the cache -- the
+    previous season a carry-over prior asks for, say -- would otherwise be
+    fetched for real, with a polite one-second gap per club.
+    """
+    from massey.leagues import nhl
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("tests must not fetch from the live NHL API")
+
+    monkeypatch.setattr(nhl, "build_schedule_api", refuse)
