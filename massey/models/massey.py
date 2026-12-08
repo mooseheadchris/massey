@@ -21,7 +21,7 @@ new margin definition) only needs a converter.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
@@ -43,12 +43,21 @@ class Game:
             The units are the league's choice -- points for the NFL,
             outcome-based standings-style points for the NHL.
         neutral: ``True`` for games at a neutral site, which get no HFA term.
+        weight: How much this game counts in the least-squares fit. ``1.0``
+            for every game is an ordinary Massey fit; smaller weights on older
+            games give recency weighting.
+        features: Extra home-relative covariates as ``(name, value)`` pairs,
+            e.g. ``(("b2b", 1.0),)``. Each distinct name gets one fitted,
+            unpenalised coefficient, exactly as the home-field term does. A
+            game that does not list a feature has value ``0`` for it.
     """
 
     home: str
     away: str
     margin: float
     neutral: bool = False
+    weight: float = 1.0
+    features: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,6 +78,8 @@ class MasseyResult:
             :mod:`massey.backtest` for that.
         prior_teams: How many teams the ridge was pulled toward a prior rating
             for, rather than toward zero. ``0`` for an ordinary fit.
+        coefficients: Feature name -> fitted coefficient, for any covariates
+            the games carried. Empty for an ordinary fit.
     """
 
     ratings: dict[str, float]
@@ -78,6 +89,7 @@ class MasseyResult:
     n_games: int
     residual_mae: float
     prior_teams: int = 0
+    coefficients: dict[str, float] = field(default_factory=dict)
 
     @property
     def teams(self) -> list[str]:
@@ -126,6 +138,8 @@ def solve_massey(
     for game in rows:
         if game.home == game.away:
             raise ValueError(f"game lists {game.home!r} as both home and away")
+        if not (np.isfinite(game.weight) and game.weight >= 0):
+            raise ValueError(f"game weight must be finite and non-negative, got {game.weight}")
 
     teams = sorted({team for game in rows for team in (game.home, game.away)})
     index = {team: i for i, team in enumerate(teams)}
@@ -134,21 +148,34 @@ def solve_massey(
     # Only fit an HFA term if at least one game actually had a home venue;
     # otherwise its column would be all zeros and the system singular.
     has_hfa = estimate_hfa and any(not game.neutral for game in rows)
-    n_params = n_teams + (1 if has_hfa else 0)
     hfa_col = n_teams  # only meaningful when has_hfa
+    first_feature_col = n_teams + (1 if has_hfa else 0)
+    # A feature that is zero in every game has nothing to estimate from and
+    # would make the system singular, so it gets no column (and no coefficient,
+    # which predict_margin reads as zero).
+    feature_names = sorted(
+        {name for game in rows for name, value in game.features if value != 0}
+    )
+    feature_col = {name: first_feature_col + i for i, name in enumerate(feature_names)}
+    n_params = first_feature_col + len(feature_names)
 
     design = np.zeros((len(rows), n_params))
     margins = np.zeros(len(rows))
+    weights = np.zeros(len(rows))
     for i, game in enumerate(rows):
         design[i, index[game.home]] = 1.0
         design[i, index[game.away]] = -1.0
         if has_hfa and not game.neutral:
             design[i, hfa_col] = 1.0
+        for name, value in game.features:
+            if name in feature_col:
+                design[i, feature_col[name]] = float(value)
         margins[i] = game.margin
+        weights[i] = game.weight
 
     prior_vector, prior_teams = _prior_vector(prior, index, n_params)
     params = _solve_constrained_ridge(
-        design, margins, n_teams=n_teams, ridge=ridge, prior=prior_vector
+        design, margins, n_teams=n_teams, ridge=ridge, prior=prior_vector, weights=weights
     )
 
     fitted = design @ params
@@ -167,6 +194,7 @@ def solve_massey(
         n_games=len(rows),
         residual_mae=residual_mae,
         prior_teams=prior_teams,
+        coefficients={name: float(params[col]) for name, col in feature_col.items()},
     )
 
 
@@ -253,8 +281,9 @@ def _solve_constrained_ridge(
     n_teams: int,
     ridge: float,
     prior: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Minimise ``||Xb - y||^2 + ridge * ||b_teams - p||^2`` with the team block
+    """Minimise ``sum w (Xb - y)^2 + ridge * ||b_teams - p||^2`` with the team block
     constrained to sum to zero.
 
     The sum-to-zero constraint is enforced exactly with a Lagrange multiplier
@@ -277,6 +306,9 @@ def _solve_constrained_ridge(
             untouched and only adds ``ridge * p`` to the target, since
             minimising ``||Xb - y||^2 + L||b - p||^2`` gives
             ``(X'X + L)b = X'y + Lp``.
+        weights: Per-game weights ``w``; ``None`` means every game counts 1.
+            Weighted least squares just replaces ``X'X`` and ``X'y`` with
+            ``X'WX`` and ``X'Wy``.
 
     Returns:
         The ``(n_params,)`` parameter vector.
@@ -286,8 +318,9 @@ def _solve_constrained_ridge(
     penalty = np.zeros(n_params)
     penalty[:n_teams] = ridge
 
-    normal = design.T @ design + np.diag(penalty)
-    target = design.T @ margins
+    weighted = design if weights is None else design * weights[:, None]
+    normal = weighted.T @ design + np.diag(penalty)
+    target = weighted.T @ margins
     if prior is not None:
         # Elementwise, so the HFA column contributes nothing: its penalty is
         # zero, which multiplies away whatever the prior holds there.
@@ -319,6 +352,7 @@ def predict_margin(
     away: str,
     *,
     neutral: bool = False,
+    features: Iterable[tuple[str, float]] = (),
 ) -> float:
     """Predict the home-relative margin of a matchup from fitted ratings.
 
@@ -327,6 +361,9 @@ def predict_margin(
         home: Home (or first-listed) team identifier.
         away: Away (or second-listed) team identifier.
         neutral: When ``True``, the HFA term is omitted.
+        features: Covariates for this matchup, as on :class:`Game`. A feature
+            the fit has no coefficient for contributes nothing, as does one
+            the fit has but the matchup does not list.
 
     Returns:
         The predicted home-relative margin.
@@ -340,4 +377,5 @@ def predict_margin(
             raise KeyError(f"{team!r} has no rating in this fit")
 
     edge = result.ratings[home] - result.ratings[away]
+    edge += sum(result.coefficients.get(name, 0.0) * float(value) for name, value in features)
     return edge if neutral else edge + result.hfa

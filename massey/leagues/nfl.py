@@ -49,6 +49,11 @@ default_prior_retention = 0.5
 #: predictions to fit its own scale.
 default_logistic_scale = 0.13
 
+#: Recency weighting and the back-to-back term are NHL augmentations. The NFL
+#: plays weekly, so there are no back-to-backs, and neither was tuned here.
+default_half_life_days: float | None = None
+default_rest_features = False
+
 #: Knobs for the NFL margin definition. Edit these rather than passing
 #: arguments around.
 NFL_CONFIG: dict[str, Any] = {

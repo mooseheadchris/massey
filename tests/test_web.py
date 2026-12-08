@@ -346,7 +346,7 @@ def test_exported_nhl_page_uses_the_leagues_own_columns(nhl_full_cache: Path, tm
     assert code == 0
 
     season = _embedded_payload(output_dir / "nhl.html")["seasons"][0]
-    assert season["margin_units"] == "outcome points"
+    assert season["margin_units"] == "goals"  # the NHL's default target
     team = season["teams"][0]
     assert "ot_losses" in team and "standings_points" in team
     assert "ties" not in team

@@ -35,36 +35,36 @@ def test_team_discovery_ignores_preseason_opponents(nhl_full_cache: Path):
 
 
 def test_preseason_games_are_never_rated(nhl_full_cache: Path):
-    games = nhl.load_games(2025, cache_dir=nhl_full_cache)
+    games = nhl.load_games(2025, cache_dir=nhl_full_cache, margin_mode="outcome")
 
     assert len(games) == EXPECTED_GAMES  # the exhibition is not among them
     assert "EBB" not in {game.home for game in games} | {game.away for game in games}
     # Not even with --include-playoffs, which widens to the postseason only.
-    widened = nhl.load_games(2025, cache_dir=nhl_full_cache, include_playoffs=True)
+    widened = nhl.load_games(2025, cache_dir=nhl_full_cache, include_playoffs=True, margin_mode="outcome")
     assert "2025010001" not in {game.game_id for game in widened}
 
 
 def test_games_are_deduplicated_across_club_schedules(nhl_full_cache: Path):
     # Each game appears in two clubs' schedules, so a naive concatenation would
     # double-count every one of them.
-    games = nhl.load_games(2025, cache_dir=nhl_full_cache)
+    games = nhl.load_games(2025, cache_dir=nhl_full_cache, margin_mode="outcome")
     assert len(games) == EXPECTED_GAMES
     assert len({game.game_id for game in games}) == EXPECTED_GAMES
 
 
 def test_margins_only_ever_take_the_configured_values(nhl_full_cache: Path):
-    games = nhl.load_games(2025, cache_dir=nhl_full_cache)
+    games = nhl.load_games(2025, cache_dir=nhl_full_cache, margin_mode="outcome")
     assert {game.margin for game in games} == {-3, -2, -1, 1, 2, 3}
 
 
 def test_every_team_plays_the_same_number_of_games(nhl_full_cache: Path):
-    games = nhl.load_games(2025, cache_dir=nhl_full_cache)
+    games = nhl.load_games(2025, cache_dir=nhl_full_cache, margin_mode="outcome")
     result = solve_massey([game.to_game() for game in games])
     assert set(result.games_played.values()) == {62}
 
 
 def test_ratings_recover_the_hidden_strength_order(nhl_full_cache: Path):
-    games = nhl.load_games(2025, cache_dir=nhl_full_cache)
+    games = nhl.load_games(2025, cache_dir=nhl_full_cache, margin_mode="outcome")
     result = solve_massey([game.to_game() for game in games])
 
     # The fixture's strength runs down the team list in order, so the fitted
@@ -78,7 +78,7 @@ def test_ratings_recover_the_hidden_strength_order(nhl_full_cache: Path):
 
 
 def test_hfa_is_positive_and_modest(nhl_full_cache: Path):
-    games = nhl.load_games(2025, cache_dir=nhl_full_cache)
+    games = nhl.load_games(2025, cache_dir=nhl_full_cache, margin_mode="outcome")
     result = solve_massey([game.to_game() for game in games])
 
     # The fixture gives the home side a one-point edge on a +/-3 scale.
@@ -91,6 +91,7 @@ def test_cli_rate_runs_end_to_end(nhl_full_cache: Path, tmp_path: Path, capsys):
         [
             "rate",
             "--league", "nhl",
+            "--margin-mode", "outcome",
             "--season", "2025",
             "--cache-dir", str(nhl_full_cache),
             "--output-dir", str(output_dir),
@@ -120,6 +121,11 @@ def test_cli_backtest_beats_the_home_baseline(nhl_full_cache: Path, tmp_path: Pa
         [
             "backtest",
             "--league", "nhl",
+            "--margin-mode", "outcome",
+            # The fixture's ratings are exact and it plays no back-to-backs by
+            # design, so pin the pre-tuning model this test was written for.
+            "--ridge", "1",
+            "--no-rest",
             "--season", "2025",
             "--cache-dir", str(nhl_full_cache),
             "--output-dir", str(output_dir),
@@ -154,6 +160,7 @@ def test_backtest_predictions_csv_has_one_row_per_evaluated_game(
         [
             "backtest",
             "--league", "nhl",
+            "--margin-mode", "outcome",
             "--season", "2025",
             "--cache-dir", str(nhl_full_cache),
             "--output-dir", str(output_dir),

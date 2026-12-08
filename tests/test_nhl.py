@@ -124,7 +124,7 @@ def test_current_season_rolls_over_in_july():
 # --------------------------------------------------------------------------- #
 
 def test_load_games_from_cache(nhl_cache: Path):
-    games = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+    games = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
 
     # Five completed regular-season games. The unplayed game, the in-progress
     # game and the playoff game are all excluded, and the two games that appear
@@ -142,7 +142,7 @@ def test_load_games_from_cache(nhl_cache: Path):
 def test_load_games_maps_outcomes_to_margins(nhl_cache: Path):
     games = {
         game.game_id: game
-        for game in nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+        for game in nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
     }
 
     # TOR 5-2 MTL in regulation, at home.
@@ -163,7 +163,7 @@ def test_load_games_maps_outcomes_to_margins(nhl_cache: Path):
 def test_load_games_flags_neutral_sites(nhl_cache: Path):
     games = {
         game.game_id: game
-        for game in nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+        for game in nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
     }
     assert games["2025020005"].neutral is True
     assert games["2025020001"].neutral is False
@@ -172,7 +172,7 @@ def test_load_games_flags_neutral_sites(nhl_cache: Path):
 def test_load_games_keeps_raw_scores_for_reporting(nhl_cache: Path):
     games = {
         game.game_id: game
-        for game in nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+        for game in nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
     }
     blowout = games["2025020005"]
     assert (blowout.home_score, blowout.away_score) == (6, 1)
@@ -181,15 +181,15 @@ def test_load_games_keeps_raw_scores_for_reporting(nhl_cache: Path):
 
 
 def test_load_games_is_chronological(nhl_cache: Path):
-    games = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+    games = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
     assert [game.date for game in games] == sorted(game.date for game in games)
 
 
 def test_include_playoffs_adds_postseason_games(nhl_cache: Path):
-    regular = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+    regular = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
     with_playoffs = nhl.load_games(
         2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], include_playoffs=True
-    )
+    , margin_mode="outcome")
 
     added = {game.game_id for game in with_playoffs} - {game.game_id for game in regular}
     assert added == {"2025030001"}
@@ -199,7 +199,7 @@ def test_include_playoffs_adds_postseason_games(nhl_cache: Path):
 
 def test_as_of_cutoff_is_exclusive(nhl_cache: Path):
     games = nhl.load_games(
-        2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], as_of=date(2025, 10, 14)
+        2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], as_of=date(2025, 10, 14), margin_mode="outcome"
     )
     # The 14 October game is excluded: "as of" means the ratings you carry
     # *into* that date.
@@ -207,15 +207,15 @@ def test_as_of_cutoff_is_exclusive(nhl_cache: Path):
 
 
 def test_week_argument_is_ignored_for_the_nhl(nhl_cache: Path):
-    unfiltered = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
-    with_week = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], week=3)
+    unfiltered = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
+    with_week = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], week=3, margin_mode="outcome")
     assert [game.game_id for game in with_week] == [game.game_id for game in unfiltered]
 
 
 def test_home_won_is_derived_from_the_scores(nhl_cache: Path):
     games = {
         game.game_id: game
-        for game in nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+        for game in nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
     }
     assert games["2025020001"].home_won is True
     assert games["2025020003"].home_won is False
@@ -224,7 +224,7 @@ def test_home_won_is_derived_from_the_scores(nhl_cache: Path):
 def test_games_feed_the_solver(nhl_cache: Path):
     from massey.models import solve_massey
 
-    games = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+    games = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
     result = solve_massey([game.to_game() for game in games])
 
     assert set(result.ratings) == {"TOR", "MTL", "BOS"}
@@ -350,7 +350,7 @@ def test_a_transient_failure_is_retried(tmp_path: Path, monkeypatch):
 def test_preseason_games_are_excluded(nhl_cache: Path):
     # A club's schedule opens with preseason exhibitions (gameType 1). They are
     # not competitive results and must never reach the ratings.
-    games = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"])
+    games = nhl.load_games(2025, cache_dir=nhl_cache, teams=["TOR", "MTL"], margin_mode="outcome")
 
     assert "2025010010" not in {game.game_id for game in games}
     assert "OTT" not in {game.home for game in games} | {game.away for game in games}
@@ -388,3 +388,50 @@ def test_previous_season_steps_back_one_year():
     assert nhl.previous_season(2026) == 2025
     assert nhl.previous_season("20262027") == 2025
     assert nhl.season_id(nhl.previous_season(2026)) == "20252026"
+
+
+# --------------------------------------------------------------------------- #
+# Alternative margin targets
+# --------------------------------------------------------------------------- #
+
+from datetime import date as _date
+
+from massey.leagues.base import GameRecord as _GR
+from massey.leagues.nhl import remargin as _remargin
+
+
+def _rec(hs, as_, outcome):
+    return _GR("g", _date(2025, 1, 1), "TOR", "MTL", 0.0, False, hs, as_, None, outcome)
+
+
+def test_remargin_goals_caps_blowouts():
+    out = _remargin([_rec(7, 1, "REG"), _rec(2, 3, "OT"), _rec(1, 3, "REG")], "goals", cap=3)
+    assert [r.margin for r in out] == [3.0, -1.0, -2.0]
+
+
+def test_remargin_goals_uncapped():
+    assert _remargin([_rec(7, 1, "REG")], "goals", cap=None)[0].margin == 6.0
+
+
+def test_remargin_regulation_scores_ot_and_so_as_level():
+    games = [_rec(4, 3, "OT"), _rec(2, 3, "SO"), _rec(5, 1, "REG")]
+    assert [r.margin for r in _remargin(games, "regulation", cap=3)] == [0.0, 0.0, 3.0]
+    credited = _remargin(games, "regulation", cap=3, ot_credit=0.25)
+    assert [r.margin for r in credited] == [0.25, -0.25, 3.0]
+
+
+def test_remargin_outcome_restores_points_scale():
+    out = _remargin([_rec(4, 3, "OT"), _rec(1, 2, "SO"), _rec(3, 0, "REG")], "outcome")
+    assert [r.margin for r in out] == [2, -1, 3]
+
+
+def test_remargin_keeps_winner():
+    out = _remargin([_rec(4, 3, "OT"), _rec(2, 3, "SO")], "regulation")
+    assert [r.home_won for r in out] == [True, False]
+
+
+def test_remargin_rejects_unknown_mode():
+    import pytest
+
+    with pytest.raises(ValueError, match="margin mode"):
+        _remargin([_rec(1, 0, "REG")], "xg")

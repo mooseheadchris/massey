@@ -336,3 +336,77 @@ def test_carry_over_prior_rejects_a_nonsense_retention(retention):
 
 def _ranking(result: MasseyResult) -> list[str]:
     return sorted(result.ratings, key=lambda team: -result.ratings[team])
+
+
+# --------------------------------------------------------------------------- #
+# Weights and covariates
+# --------------------------------------------------------------------------- #
+
+def test_uniform_weights_match_unweighted_fit():
+    plain = solve_massey(synthetic_games(), ridge=3.0)
+    weighted = solve_massey(
+        [Game(g.home, g.away, g.margin, g.neutral, weight=1.0) for g in synthetic_games()],
+        ridge=3.0,
+    )
+    for team in TRUE_RATINGS:
+        assert weighted.ratings[team] == pytest.approx(plain.ratings[team], abs=1e-12)
+    assert weighted.hfa == pytest.approx(plain.hfa, abs=1e-12)
+
+
+def test_weights_downweight_contradicting_games():
+    games = synthetic_games()
+    # A fluke: the worst team routs the best at home, counted at almost nothing.
+    fluke = Game("Ducks", "Aces", 40.0, weight=1e-9)
+    result = solve_massey(games + [fluke], ridge=0.0)
+    assert result.ratings["Aces"] == pytest.approx(TRUE_RATINGS["Aces"], abs=1e-6)
+
+    heavy = solve_massey(games + [Game("Ducks", "Aces", 40.0, weight=5.0)], ridge=0.0)
+    assert heavy.ratings["Ducks"] > result.ratings["Ducks"] + 1.0
+
+
+def test_zero_weight_equals_dropping_the_game():
+    games = synthetic_games()
+    dropped = solve_massey(games[1:], ridge=1.0)
+    zeroed = solve_massey([Game(games[0].home, games[0].away, 99.0, weight=0.0)] + games[1:], ridge=1.0)
+    for team in TRUE_RATINGS:
+        assert zeroed.ratings[team] == pytest.approx(dropped.ratings[team], abs=1e-9)
+
+
+def test_negative_weight_rejected():
+    with pytest.raises(ValueError, match="weight"):
+        solve_massey([Game("Aces", "Bears", 1.0, weight=-1.0)])
+
+
+def test_recovers_planted_feature_coefficient():
+    effect = -1.75
+    games = []
+    for i, (home, away) in enumerate(itertools.permutations(TRUE_RATINGS, 2)):
+        flag = (1.0, 0.0, -1.0)[i % 3]
+        margin = TRUE_RATINGS[home] - TRUE_RATINGS[away] + TRUE_HFA + effect * flag
+        games.append(Game(home, away, margin, features=(("b2b", flag),)))
+
+    result = solve_massey(games, ridge=0.0)
+    assert result.coefficients["b2b"] == pytest.approx(effect, abs=1e-9)
+    assert result.hfa == pytest.approx(TRUE_HFA, abs=1e-9)
+    for team, expected in TRUE_RATINGS.items():
+        assert result.ratings[team] == pytest.approx(expected, abs=1e-9)
+
+    base = predict_margin(result, "Aces", "Bears")
+    assert predict_margin(result, "Aces", "Bears", features=(("b2b", 1.0),)) == pytest.approx(
+        base + effect
+    )
+
+
+def test_all_zero_feature_gets_no_coefficient():
+    games = [Game(g.home, g.away, g.margin, features=(("b2b", 0.0),)) for g in synthetic_games()]
+    result = solve_massey(games, ridge=0.0)
+    assert result.coefficients == {}
+    assert result.hfa == pytest.approx(TRUE_HFA, abs=1e-9)
+    # An unknown feature contributes nothing to a prediction.
+    assert predict_margin(result, "Aces", "Bears", features=(("b2b", 1.0),)) == pytest.approx(
+        predict_margin(result, "Aces", "Bears")
+    )
+
+
+def test_ordinary_fit_has_no_coefficients():
+    assert solve_massey(synthetic_games()).coefficients == {}
